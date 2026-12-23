@@ -16,6 +16,11 @@
 #include "tt-umd/utils/mmio_timeout_config.hpp"
 
 #if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 #include <immintrin.h>
 #endif
 
@@ -43,6 +48,32 @@ auto make_mmio_timeout_guard(
 
 // Opt-in per-op MMIO timing instrumentation, toggled by TT_UMD_MEMCPY_TIMING.
 const bool MEMCPY_TIMING_ENABLED = std::getenv("TT_UMD_MEMCPY_TIMING") != nullptr;
+
+#if defined(__x86_64__) || defined(_M_X64)
+// Linux KVM's in-kernel x86 MMIO emulator rejects 256-bit AVX2 vmovups/vmovdqu
+// on trapped PCIe BAR MMIO windows with #UD (SIGILL). Auto-detect virtualized
+// guests via CPUID leaf 1 ECX[31] (hypervisor present bit) and allow explicit
+// override via TT_UMD_SCALAR_MMIO=1|0.
+bool use_scalar_mmio() {
+    static const bool enabled = []() {
+        if (const char* env = std::getenv("TT_UMD_SCALAR_MMIO")) {
+            return std::strcmp(env, "0") != 0;
+        }
+#if defined(_MSC_VER)
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, 1);
+        return (static_cast<unsigned int>(regs[2]) & (1u << 31)) != 0;
+#else
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+            return (ecx & (1u << 31)) != 0;
+        }
+        return false;
+#endif
+    }();
+    return enabled;
+}
+#endif
 
 }  // namespace
 
@@ -124,6 +155,40 @@ void memcpy_to_device(volatile void* dest, const void* src, std::size_t size, co
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
+    if (use_scalar_mmio()) {
+        while (size >= 8 && (reinterpret_cast<std::uintptr_t>(d) % 8) != 0) {
+            std::uint32_t tmp;
+            std::memcpy(&tmp, s, sizeof(tmp));
+            auto t = std::chrono::steady_clock::now();
+            *reinterpret_cast<volatile std::uint32_t*>(d) = tmp;
+            check(t, 4);
+            d += 4;
+            s += 4;
+            size -= 4;
+        }
+        while (size >= 64) {
+            auto t = std::chrono::steady_clock::now();
+            for (int j = 0; j < 8; ++j) {
+                std::uint64_t tmp;
+                std::memcpy(&tmp, s, sizeof(tmp));
+                *reinterpret_cast<volatile std::uint64_t*>(d) = tmp;
+                d += 8;
+                s += 8;
+            }
+            check(t, 64);
+            size -= 64;
+        }
+        while (size >= 8) {
+            std::uint64_t tmp;
+            std::memcpy(&tmp, s, sizeof(tmp));
+            auto t = std::chrono::steady_clock::now();
+            *reinterpret_cast<volatile std::uint64_t*>(d) = tmp;
+            check(t, 8);
+            d += 8;
+            s += 8;
+            size -= 8;
+        }
+    } else {
     // The AVX2 intrinsics below are not themselves volatile. Each record_and_check() call
     // is an opaque function call and therefore acts as a compiler barrier — it prevents
     // the compiler from reordering the volatile-conceptual SIMD store around it. The
@@ -189,6 +254,7 @@ void memcpy_to_device(volatile void* dest, const void* src, std::size_t size, co
     }
 
     d = reinterpret_cast<volatile std::uint8_t*>(d_simd);
+    }
 
 #elif defined(__riscv) && (__riscv_xlen == 64)
     // riscv64: the generic GNUC path below copies through vector types declared aligned(1), which
@@ -358,6 +424,37 @@ void memcpy_from_device(
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
+    if (use_scalar_mmio()) {
+        while (size >= 8 && (reinterpret_cast<std::uintptr_t>(s) % 8) != 0) {
+            auto t = std::chrono::steady_clock::now();
+            std::uint32_t tmp = *reinterpret_cast<const volatile std::uint32_t*>(s);
+            check(t, 4);
+            std::memcpy(d, &tmp, sizeof(tmp));
+            d += 4;
+            s += 4;
+            size -= 4;
+        }
+        while (size >= 64) {
+            auto t = std::chrono::steady_clock::now();
+            for (int j = 0; j < 8; ++j) {
+                std::uint64_t tmp = *reinterpret_cast<const volatile std::uint64_t*>(s);
+                std::memcpy(d, &tmp, sizeof(tmp));
+                d += 8;
+                s += 8;
+            }
+            check(t, 64);
+            size -= 64;
+        }
+        while (size >= 8) {
+            auto t = std::chrono::steady_clock::now();
+            std::uint64_t tmp = *reinterpret_cast<const volatile std::uint64_t*>(s);
+            check(t, 8);
+            std::memcpy(d, &tmp, sizeof(tmp));
+            d += 8;
+            s += 8;
+            size -= 8;
+        }
+    } else {
     // See memcpy_to_device for the volatile-ordering / compiler-barrier reasoning.
     // The bulk loop checks the timeout once per 256-byte block (after all 8 unrolled
     // AVX2 loads), so the CPU can keep 8 non-posted PCIe reads in flight concurrently
@@ -421,6 +518,7 @@ void memcpy_from_device(
     }
 
     s = reinterpret_cast<const volatile std::uint8_t*>(s_simd);
+    }
 
 #elif defined(__riscv) && (__riscv_xlen == 64)
     // riscv64: mirror of the store path above — explicit 8-byte volatile loads rather than the
